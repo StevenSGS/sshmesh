@@ -1,0 +1,9 @@
+# Fixture ssh_config. cli.bats only needs an alias to exist; no connection is
+# ever attempted. The address is documentation-range and never dialled.
+Host testnode
+  HostName 192.0.2.10
+  User testuser
+  Port 22
+  IdentityFile /dev/null
+  StrictHostKeyChecking no
+  UserKnownHostsFile /dev/null

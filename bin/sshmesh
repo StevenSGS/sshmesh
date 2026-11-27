@@ -1,0 +1,604 @@
+#!/bin/sh
+# sshmesh - declarative SSH tunnels that never listen on a public interface.
+set -eu
+
+VERSION=1.0.0
+PROGRAM=sshmesh
+
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/$PROGRAM"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$PROGRAM"
+
+if [ -n "${SSHMESH_STATE_DIR:-}" ]; then
+  STATE_DIR=$SSHMESH_STATE_DIR
+fi
+if [ -n "${SSHMESH_CONFIG_DIR:-}" ]; then
+  CONFIG_DIR=$SSHMESH_CONFIG_DIR
+fi
+
+usage() {
+  cat <<'EOF'
+sshmesh - declarative SSH tunnels, loopback only
+
+USAGE
+  sshmesh HOST LOCAL:REMOTE [LOCAL:REMOTE ...]     forward local ports
+  sshmesh HOST LOCAL:DESTHOST:REMOTE [...]         reach a third host
+  sshmesh --profile NAME                           run a saved profile
+  sshmesh --list                                   tunnels running in background
+  sshmesh --stop NAME|HOST                         stop a background tunnel
+  sshmesh --check PROFILE|HOST                     validate without connecting
+  sshmesh askpass                                  graphical password helper
+
+OPTIONS
+  -R, --reverse        the remote side listens instead
+  -b, --background     detach and keep the tunnel running
+  -k, --keep           do not give up when a port is already in use
+      --ssh-config F   read hosts from an alternate ssh config file
+      --ssh-option OPT pass an extra option to ssh (repeatable)
+      --verbose        echo the ssh command that will run
+  -h, --help           this help
+  -V, --version        print the version
+
+PORTS
+  LOCAL and REMOTE are integers 1-65535. A bare port on the remote side is
+  resolved on the remote machine, so it can be any service the host can see.
+  Nothing is ever bound to 0.0.0.0: both ends use loopback.
+
+HOSTS
+  HOST is any name your ~/.ssh/config already knows, or user@address.
+  sshmesh never ships a host list. Read it from your own configuration.
+
+PROFILES
+  A profile is a file in ~/.config/sshmesh/profiles/NAME.conf:
+
+      host    example-node
+      reverse no
+      bind    127.0.0.1
+      map     5432:5432
+      map     8080:web.internal:80
+
+  Run them all with: sshmesh --profile NAME
+  See examples/ for more.
+
+EXIT CODES
+  0 success   1 runtime failure   2 usage error   3 port already in use
+EOF
+}
+
+die() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 2; }
+fail() { printf '%s: %s\n' "$PROGRAM" "$*" >&2; exit 1; }
+
+is_port() {
+  case "${1:-}" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$1" -ge 1 ] && [ "$1" -le 65535 ]
+}
+
+port_in_use() {
+  port=$1
+  # Each probe must prove it can actually see the socket table before its
+  # answer is trusted. Two traps found the hard way:
+  #   - BusyBox lsof exits 0 on "no match", so a bare exit code is useless.
+  #   - Android's ss exits 0 with an empty table (netlink denied).
+  # A probe that cannot see must stay silent, not answer "free".
+  if command -v ss >/dev/null 2>&1; then
+    out=$(ss -ltnH 2>/dev/null)
+    if [ -n "$out" ]; then
+      printf '%s\n' "$out" | awk '{print $4}' | awk -F: -v p="$port" \
+        '$(NF) == p { found = 1 } END { exit !found }' && return 0
+      return 1
+    fi
+  fi
+  if command -v lsof >/dev/null 2>&1; then
+    out=$(lsof -nP -iTCP:"$port" -sTCP:LISTEN 2>/dev/null | awk 'NR > 1')
+    case "$out" in
+      *127.0.0.1:"$port"*|*0.0.0.0:"$port"*|*"[::]":"$port"*) return 0 ;;
+    esac
+    # Empty output from a real lsof means free; from BusyBox lsof it means
+    # nothing at all, so fall through to the next probe.
+    if lsof -nP -iTCP -sTCP:LISTEN 2>/dev/null | grep -q .; then
+      return 1
+    fi
+  fi
+  if command -v netstat >/dev/null 2>&1; then
+    out=$(netstat -an 2>/dev/null)
+    if printf '%s\n' "$out" | grep -q 'LISTEN'; then
+      printf '%s\n' "$out" | awk -v p="$port" '
+        { for (i = 1; i <= NF; i++) if ($i ~ ("[.:]" p "$")) { found = 1; exit } }
+        END { exit !found }
+      ' && return 0
+      return 1
+    fi
+  fi
+  if command -v nc >/dev/null 2>&1; then
+    nc -z 127.0.0.1 "$port" >/dev/null 2>&1 && return 0
+    return 1
+  fi
+  return 1
+}
+
+sanitize() {
+  printf '%s' "$1" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-64
+}
+
+ensure_dirs() {
+  if [ ! -d "$STATE_DIR" ]; then
+    mkdir -p "$STATE_DIR" || fail "cannot create $STATE_DIR"
+  fi
+  chmod 700 "$STATE_DIR" 2>/dev/null || true
+  if [ ! -d "$CONFIG_DIR" ]; then
+    mkdir -p "$CONFIG_DIR" 2>/dev/null || true
+  fi
+}
+
+# ---------------------------------------------------------------- askpass ----
+
+cmd_askpass() {
+  title=${1:-${ASKPASS_TITLE:-sudo}}
+  runtime="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
+  if [ -z "${WAYLAND_DISPLAY:-}" ] || [ ! -S "$runtime/$WAYLAND_DISPLAY" ]; then
+    for sock in "$runtime"/wayland-[0-9]*; do
+      [ -S "$sock" ] || continue
+      WAYLAND_DISPLAY=${sock##*/}
+      export WAYLAND_DISPLAY
+      break
+    done
+  fi
+
+  if [ -S "$runtime/bus" ]; then
+    DBUS_SESSION_BUS_ADDRESS="unix:path=$runtime/bus"
+    export DBUS_SESSION_BUS_ADDRESS
+  fi
+
+  for tool in zenity kdialog yad; do
+    if command -v "$tool" >/dev/null 2>&1; then
+      case "$tool" in
+        zenity)  exec zenity --password --title="$title" ;;
+        kdialog) exec kdialog --password "$title" ;;
+        yad)     exec yad --entry --hide-text --title="$title" ;;
+      esac
+    fi
+  done
+
+  if [ -t 0 ] && [ -t 1 ]; then
+    printf '%s: ' "$title" >&2
+    stty -echo 2>/dev/null || true
+    IFS= read -r answer || true
+    stty echo 2>/dev/null || true
+    printf '\n' >&2
+    printf '%s\n' "$answer"
+    return 0
+  fi
+
+  fail "askpass: no graphical helper available (tried zenity, kdialog, yad)"
+}
+
+# --------------------------------------------------------------- ssh host ----
+
+# Validate a host reference without inventing one. Accepts an alias from
+# an ssh config file, an explicit user@host, or any name that resolves.
+# ssh -G is asked first because it is instant and honours --ssh-config;
+# DNS is only a fallback and is always time-boxed.
+check_host() {
+  host=$1
+  case "$host" in
+    *@*) return 0 ;;
+  esac
+
+  ssh_config=$HOME/.ssh/config
+  if [ -n "${SSH_CONFIG_FILE:-}" ]; then
+    ssh_config=$SSH_CONFIG_FILE
+  fi
+
+  if [ -f "$ssh_config" ]; then
+    if awk -v h="$host" '
+      tolower($1) == "host" {
+        for (i = 2; i <= NF; i++) if ($i == h) found = 1
+      }
+      END { exit !found }
+    ' "$ssh_config" 2>/dev/null; then
+      return 0
+    fi
+  fi
+
+  if command -v ssh >/dev/null 2>&1; then
+    if [ -n "${SSH_CONFIG_FILE:-}" ]; then
+      resolved=$(ssh -F "$SSH_CONFIG_FILE" -G "$host" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')
+    else
+      resolved=$(ssh -G "$host" 2>/dev/null | awk '$1 == "hostname" { print $2; exit }')
+    fi
+    if [ -n "$resolved" ] && [ "$resolved" != "$host" ]; then
+      return 0
+    fi
+  fi
+
+  if command -v getent >/dev/null 2>&1; then
+    if command -v timeout >/dev/null 2>&1; then
+      timeout 3 getent hosts "$host" >/dev/null 2>&1 && return 0
+    else
+      getent hosts "$host" >/dev/null 2>&1 && return 0
+    fi
+  fi
+
+  return 1
+}
+
+# ------------------------------------------------------------------ tunnel ----
+
+build_mappings() {
+  # Sets MAPPING_COUNT and mapping_1 .. mapping_N as "lport:dhost:rport"
+  MAPPING_COUNT=0
+  for raw in $1; do
+    simple=1
+    case "$raw" in
+      *:*:*)
+        simple=0
+        lport=${raw%%:*}
+        rest=${raw#*:}
+        dhost=${rest%%:*}
+        rport=${rest#*:}
+        case "$dhost" in
+          ''|*:*) die "invalid mapping (too many colons): $raw" ;;
+        esac
+        ;;
+      *:*)
+        lport=${raw%%:*}
+        rport=${raw#*:}
+        dhost=127.0.0.1
+        ;;
+      *)
+        die "invalid mapping: $raw (expected LOCAL:REMOTE or LOCAL:DESTHOST:REMOTE)"
+        ;;
+    esac
+    is_port "$lport" || die "invalid local port: $lport"
+    is_port "$rport" || die "invalid remote port: $rport"
+    case "$dhost" in
+      *[!A-Za-z0-9._:-]*) die "invalid destination host: $dhost" ;;
+    esac
+    MAPPING_COUNT=$((MAPPING_COUNT + 1))
+    eval "mapping_$MAPPING_COUNT='$lport:$dhost:$rport'"
+    if [ "$simple" -eq 1 ]; then
+      map_text_append="$lport:$rport"
+    else
+      map_text_append="$lport:$dhost:$rport"
+    fi
+    if [ "$MAPPING_COUNT" -eq 1 ]; then
+      MAP_TEXT=$map_text_append
+    else
+      MAP_TEXT="$MAP_TEXT $map_text_append"
+    fi
+  done
+  [ "$MAPPING_COUNT" -gt 0 ] || die "at least one mapping is required"
+}
+
+build_ssh_args() {
+  # Sets SSH_ARGS as the common option block, one argument per line in
+  # SSH_OPTS_FILE so arguments containing spaces survive.
+  SSH_OPTS_FILE=$STATE_DIR/.sshargs.$$
+  : >"$SSH_OPTS_FILE"
+  add_opt() { printf '%s\n' "$1" >>"$SSH_OPTS_FILE"; }
+
+  add_opt "-N"
+  add_opt "-T"
+  add_opt "-o"
+  add_opt "ExitOnForwardFailure=yes"
+  add_opt "-o"
+  add_opt "ServerAliveInterval=30"
+  add_opt "-o"
+  add_opt "ServerAliveCountMax=3"
+  add_opt "-o"
+  add_opt "GatewayPorts=no"
+  add_opt "-o"
+  add_opt "ControlMaster=no"
+
+  i=1
+  m=""
+  while [ "$i" -le "$MAPPING_COUNT" ]; do
+    eval "m=\$mapping_$i"
+    lport=${m%%:*}
+    rest=${m#*:}
+    dhost=${rest%%:*}
+    rport=${rest#*:}
+    bind=${BIND_ADDR:-127.0.0.1}
+    if [ "$REVERSE" -eq 1 ]; then
+      add_opt "-R"
+      add_opt "$bind:$lport:$dhost:$rport"
+    else
+      add_opt "-L"
+      add_opt "$bind:$lport:$dhost:$rport"
+    fi
+    i=$((i + 1))
+  done
+
+  for opt in $EXTRA_OPTS; do
+    add_opt "-o"
+    add_opt "$opt"
+  done
+
+  if [ -n "${SSH_CONFIG_FILE:-}" ]; then
+    add_opt "-F"
+    add_opt "$SSH_CONFIG_FILE"
+  fi
+}
+
+run_foreground() {
+  # Read the argument list before it is removed; sharing a file between the
+  # parent and a forked child is a race, not a convenience.
+  ssh_args=$(tr '\n' ' ' <"$SSH_OPTS_FILE")
+  rm -f "$SSH_OPTS_FILE"
+  if [ "$VERBOSE" -eq 1 ]; then
+    printf '%s: ssh %s %s\n' "$PROGRAM" "$ssh_args" "$HOST" >&2
+  fi
+  # exec, not a child: the tunnel is the process. A forked ssh survives
+  # SIGTERM to the wrapper and keeps the terminal pipe open, which hangs any
+  # caller that waits for EOF.
+  # shellcheck disable=SC2086,SC2029
+  exec ssh $ssh_args "$HOST"
+}
+
+run_background() {
+  name=$1
+  pidfile="$STATE_DIR/$name.pid"
+  mapfile="$STATE_DIR/$name.map"
+  logfile="$STATE_DIR/$name.log"
+
+  if [ -f "$pidfile" ]; then
+    old=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$old" ] && kill -0 "$old" 2>/dev/null; then
+      fail "a background tunnel for $name is already running (pid $old)"
+    fi
+    rm -f "$pidfile" "$mapfile"
+  fi
+
+  ssh_args=$(tr '\n' ' ' <"$SSH_OPTS_FILE")
+  rm -f "$SSH_OPTS_FILE"
+
+  if [ "$VERBOSE" -eq 1 ]; then
+    printf '%s: ssh %s %s\n' "$PROGRAM" "$ssh_args" "$HOST" >&2
+  fi
+
+  # shellcheck disable=SC2086
+  nohup ssh $ssh_args "$HOST" >"$logfile" 2>&1 &
+  pid=$!
+
+  printf '%s\n' "$pid" >"$pidfile"
+  printf 'host=%s maps=%s\n' "$HOST" "$MAP_TEXT" >"$mapfile"
+
+  sleep 1
+  if ! kill -0 "$pid" 2>/dev/null; then
+    printf '%s: tunnel exited immediately:\n' "$PROGRAM" >&2
+    cat "$logfile" >&2 2>/dev/null || true
+    rm -f "$pidfile" "$mapfile"
+    exit 1
+  fi
+  printf 'tunnel up: %s pid=%s (%s)\n' "$name" "$pid" "$MAP_TEXT"
+}
+
+# ---------------------------------------------------------------- profiles ----
+
+load_profile() {
+  name=$1
+  file="$CONFIG_DIR/profiles/$name.conf"
+  if [ ! -f "$file" ]; then
+    file="$CONFIG_DIR/$name.conf"
+  fi
+  [ -f "$file" ] || die "profile not found: $name (looked in $CONFIG_DIR/profiles)"
+
+  HOST=""
+  REVERSE=0
+  BIND_ADDR=127.0.0.1
+  MAPS=""
+
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(printf '%s' "$line" | sed 's/#.*//; s/^[[:space:]]*//; s/[[:space:]]*$//')
+    [ -n "$line" ] || continue
+    key=$(printf '%s' "$line" | awk '{print $1}')
+    value=$(printf '%s' "$line" | cut -s -d' ' -f2- | sed 's/^[[:space:]]*//')
+    case "$key" in
+      host)    HOST=$value ;;
+      map)
+        [ -n "$value" ] || die "$file: empty map entry"
+        if [ -z "$MAPS" ]; then MAPS=$value; else MAPS="$MAPS $value"; fi
+        ;;
+      reverse)
+        case "$value" in
+          yes|true|1) REVERSE=1 ;;
+          no|false|0|'') REVERSE=0 ;;
+          *) die "$file: reverse must be yes or no" ;;
+        esac
+        ;;
+      bind)
+        [ -n "$value" ] || die "$file: empty bind address"
+        BIND_ADDR=$value
+        ;;
+      ssh-option)
+        if [ -z "$EXTRA_OPTS" ]; then EXTRA_OPTS=$value; else EXTRA_OPTS="$EXTRA_OPTS $value"; fi
+        ;;
+      ''|'#') ;;
+      *) die "$file: unknown directive '$key'" ;;
+    esac
+  done <"$file"
+
+  [ -n "$HOST" ] || die "$file: missing 'host'"
+  [ -n "$MAPS" ] || die "$file: missing at least one 'map'"
+
+  if [ "$BIND_ADDR" != "127.0.0.1" ] && [ "$BIND_ADDR" != "::1" ] && [ "$BIND_ADDR" != "localhost" ]; then
+    if [ "${SSHMESH_ALLOW_PUBLIC_BIND:-0}" != "1" ]; then
+      die "profile $name asks to bind $BIND_ADDR; set SSHMESH_ALLOW_PUBLIC_BIND=1 to allow a non-loopback bind"
+    fi
+  fi
+}
+
+# ------------------------------------------------------------------ output ----
+
+cmd_list() {
+  found=0
+  for pidfile in "$STATE_DIR"/*.pid; do
+    [ -e "$pidfile" ] || continue
+    found=1
+    name=${pidfile##*/}
+    name=${name%.pid}
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+      detail=""
+      [ -f "$STATE_DIR/$name.map" ] && detail=$(cat "$STATE_DIR/$name.map")
+      printf '%-28s pid=%-8s %s\n' "$name" "$pid" "$detail"
+    else
+      rm -f "$pidfile" "$STATE_DIR/$name.map" "$STATE_DIR/$name.log"
+    fi
+  done
+  if [ "$found" -eq 0 ]; then
+    printf 'no background tunnels\n'
+  fi
+}
+
+cmd_stop() {
+  target=$1
+  name=$(sanitize "$target")
+  pidfile="$STATE_DIR/$name.pid"
+  if [ ! -f "$pidfile" ]; then
+    die "no background tunnel named $target"
+  fi
+  pid=$(cat "$pidfile" 2>/dev/null || true)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
+    kill "$pid" 2>/dev/null || true
+  fi
+  rm -f "$pidfile" "$STATE_DIR/$name.map" "$STATE_DIR/$name.log"
+  printf 'tunnel stopped: %s\n' "$target"
+}
+
+# ------------------------------------------------------------------- main ----
+
+MODE=run
+PROFILE=""
+HOST=""
+MAPS=""
+REVERSE=0
+BACKGROUND=0
+KEEP=0
+VERBOSE=0
+EXTRA_OPTS=""
+SSH_CONFIG_FILE=""
+forwards=""
+
+while [ $# -gt 0 ]; do
+  arg=$1
+  case "$arg" in
+    -h|--help)    usage; exit 0 ;;
+    -V|--version) printf '%s %s\n' "$PROGRAM" "$VERSION"; exit 0 ;;
+    askpass)      shift; cmd_askpass "$@"; exit 0 ;;
+    -R|--reverse) REVERSE=1; shift ;;
+    -b|--background) BACKGROUND=1; shift ;;
+    -k|--keep)    KEEP=1; shift ;;
+    --verbose)    VERBOSE=1; shift ;;
+    --list)       MODE=list; shift ;;
+    --stop)
+      [ $# -ge 2 ] || die "--stop requires a name"
+      MODE=stop; STOP_TARGET=$2; shift 2
+      ;;
+    --profile)
+      [ $# -ge 2 ] || die "--profile requires a name"
+      MODE=profile; PROFILE=$2; shift 2
+      ;;
+    --check)
+      [ $# -ge 2 ] || die "--check requires a profile name or host"
+      MODE=check; CHECK_TARGET=$2; shift 2
+      ;;
+    --ssh-option)
+      [ $# -ge 2 ] || die "--ssh-option requires a value"
+      if [ -z "$EXTRA_OPTS" ]; then EXTRA_OPTS=$2; else EXTRA_OPTS="$EXTRA_OPTS $2"; fi
+      shift 2
+      ;;
+    --ssh-config)
+      [ $# -ge 2 ] || die "--ssh-config requires a path"
+      [ -r "$2" ] || die "--ssh-config: cannot read $2"
+      SSH_CONFIG_FILE=$2
+      shift 2
+      ;;
+    --) shift; break ;;
+    -*) die "unknown option: $arg" ;;
+    *)
+      if [ "$MODE" = profile ]; then
+        die "unexpected argument: $arg"
+      fi
+      if [ -z "$HOST" ]; then
+        HOST=$arg
+      elif [ -z "$forwards" ]; then
+        forwards=$arg
+      else
+        forwards="$forwards $arg"
+      fi
+      shift
+      ;;
+  esac
+done
+[ $# -eq 0 ] || die "unexpected argument: $1"
+
+ensure_dirs
+
+case "$MODE" in
+  list) cmd_list; exit 0 ;;
+  stop) cmd_stop "$STOP_TARGET"; exit 0 ;;
+  check)
+    if [ -f "$CONFIG_DIR/profiles/$CHECK_TARGET.conf" ] || [ -f "$CONFIG_DIR/$CHECK_TARGET.conf" ]; then
+      PROFILE=$CHECK_TARGET
+      load_profile "$PROFILE"
+    else
+      HOST=$CHECK_TARGET
+      if ! check_host "$HOST"; then
+        die "host '$HOST' is not an ssh alias and does not resolve"
+      fi
+      printf 'host ok: %s\n' "$HOST"
+      exit 0
+    fi
+    ;;
+  profile)
+    load_profile "$PROFILE"
+    ;;
+  run)
+    [ -n "$HOST" ] || die "missing host (try --help)"
+    [ -n "$forwards" ] || die "missing at least one LOCAL:REMOTE mapping"
+    MAPS=$forwards
+    ;;
+esac
+
+check_host "$HOST" || die "host '$HOST' is not an ssh alias and does not resolve"
+
+build_mappings "$MAPS"
+
+# Refuse to take a port that is already serving something locally. Silent
+# port stealing is the most annoying way for a tunnel tool to fail. --check is
+# a dry validation and must not depend on what happens to be listening now.
+if [ "$REVERSE" -eq 0 ] && [ "$KEEP" -eq 0 ] && [ "$MODE" != check ]; then
+  i=1
+  m=""
+  while [ "$i" -le "$MAPPING_COUNT" ]; do
+    eval "m=\$mapping_$i"
+    lport=${m%%:*}
+    if port_in_use "$lport"; then
+      printf '%s: local port %s is already in use (pass -k to ignore)\n' "$PROGRAM" "$lport" >&2
+      exit 3
+    fi
+    i=$((i + 1))
+  done
+fi
+
+build_ssh_args
+
+if [ "$MODE" = check ]; then
+  printf 'profile ok: %s -> %s (%s)\n' "$PROFILE" "$HOST" "$MAP_TEXT"
+  rm -f "$SSH_OPTS_FILE"
+  exit 0
+fi
+
+if [ "$BACKGROUND" -eq 1 ]; then
+  if [ "$MODE" = profile ]; then
+    name=$(sanitize "$PROFILE")
+  else
+    name=$(sanitize "$HOST")
+  fi
+  run_background "$name"
+else
+  run_foreground
+fi

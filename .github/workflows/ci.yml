@@ -1,0 +1,157 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # Portable contract tests only. No sshd, no network, no root, so they run on
+  # every platform the shell runs on.
+  cli:
+    name: cli (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    defaults:
+      run:
+        shell: ${{ matrix.shell }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian
+            runner: ubuntu-latest
+            container: debian:stable-slim
+            shell: sh
+          - name: alpine
+            runner: ubuntu-latest
+            container: alpine:latest
+            shell: sh
+          - name: macos
+            runner: macos-latest
+            container: ""
+            shell: bash
+          - name: windows
+            runner: windows-latest
+            container: ""
+            shell: bash
+          - name: freebsd
+            runner: ubuntu-latest
+            container: ""
+            shell: sh
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Run on FreeBSD (QEMU)
+        if: matrix.name == 'freebsd'
+        uses: vmactions/freebsd-vm@v1
+        with:
+          usesh: true
+          prepare: pkg install -y bash
+          run: |
+            sh bin/sshmesh --version
+            sh bin/sshmesh --help > /dev/null
+            mkdir -p .ci/config/profiles
+            printf 'host testnode\nmap 8080:80\n' > .ci/config/profiles/ci.conf
+            SSHMESH_CONFIG_DIR=$PWD/.ci/config SSHMESH_STATE_DIR=$PWD/.ci/state \
+              sh bin/sshmesh --check ci --ssh-config tests/fixtures/ssh_config
+
+      - name: Install bats (Debian)
+        if: matrix.name == 'debian'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends bats shellcheck bash git ca-certificates
+
+      - name: Install bats (Alpine)
+        if: matrix.name == 'alpine'
+        run: apk add --no-cache bats shellcheck bash git ca-certificates
+
+      - name: Install bats (macOS)
+        if: matrix.name == 'macos'
+        run: brew install bats-core shellcheck
+
+      - name: Install bats (Windows)
+        if: matrix.name == 'windows'
+        shell: bash
+        run: npm install --global bats
+
+      - name: Shellcheck
+        if: matrix.name != 'windows' && matrix.name != 'freebsd'
+        run: |
+          shellcheck -s sh bin/sshmesh install.sh
+          shellcheck -s bash tests/setup-sshd.sh tests/helper.bash
+
+      - name: Run portable suite
+        if: matrix.name != 'freebsd'
+        run: bats tests/cli.bats
+
+  # Tunnel tests need a real sshd on loopback. Windows is absent on purpose:
+  # setup-sshd.sh builds Unix paths and a key file mode of 600, which Git Bash
+  # cannot honour. Documented in the README rather than faked.
+  tunnel:
+    name: tunnel (${{ matrix.name }})
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: debian
+            runner: ubuntu-latest
+            container: debian:stable-slim
+          - name: alpine
+            runner: ubuntu-latest
+            container: alpine:latest
+          - name: macos
+            runner: macos-latest
+            container: ""
+
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install dependencies (Debian)
+        if: matrix.name == 'debian'
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            bats openssh-server openssh-client \
+            iproute2 netcat-openbsd bash git ca-certificates
+          ssh-keygen -A
+
+      - name: Install dependencies (Alpine)
+        if: matrix.name == 'alpine'
+        run: |
+          apk add --no-cache \
+            bats openssh openssh-server openssh-keygen \
+            iproute2 netcat-openbsd bash git ca-certificates
+          ssh-keygen -A
+
+      - name: Install dependencies (macOS)
+        if: matrix.name == 'macos'
+        run: |
+          brew install bats-core
+          sudo systemsetup -setremotelogin on
+
+      - name: Run tunnel suite
+        run: bats tests/tunnel.bats
+
+  install:
+    name: installer is idempotent
+    runs-on: ubuntu-latest
+    container: debian:stable-slim
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install twice into a temporary prefix
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP/bin"
+          ./install.sh --prefix "$RUNNER_TEMP/bin"
+          test -x "$RUNNER_TEMP/bin/sshmesh"
+          "$RUNNER_TEMP/bin/sshmesh" --version
+
+      - name: Uninstall removes only the binary
+        run: |
+          ./install.sh --prefix "$RUNNER_TEMP/bin" --uninstall
+          test ! -e "$RUNNER_TEMP/bin/sshmesh"

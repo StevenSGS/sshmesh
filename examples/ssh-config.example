@@ -1,0 +1,12 @@
+# Add entries like these to ~/.ssh/config, then reference the alias from
+# sshmesh. sshmesh never needs to know the address, only the alias.
+Host staging-bastion
+  HostName bastion.example.net
+  User deploy
+  IdentityFile ~/.ssh/id_ed25519
+  ServerAliveInterval 30
+
+Host production-bastion
+  HostName 198.51.100.10
+  User deploy
+  ProxyJump staging-bastion
